@@ -4,6 +4,7 @@ from langgraph.graph import StateGraph,START,END
 from aws import embed,answer
 from vector import search
 from config import get_settings
+from guardrails import check_input
 
 class State(TypedDict,total=False):
     question: str
