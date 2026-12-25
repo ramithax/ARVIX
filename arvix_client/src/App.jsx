@@ -1,330 +1,830 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import RobotCanvas from './components/RobotCanvas'
 
-const HEALTH_ENDPOINT = '/api/health'
-const REFRESH_INTERVAL_MS = 30000
-
-const CHECK_META = {
-  api: {
-    label: 'FastAPI Server',
-    description: (info) => (info.status === 'ok' ? 'Responding to requests' : 'Unexpected state'),
-  },
-  database: {
-    label: 'Database',
-    description: (info) =>
-      info.status === 'configured' ? 'DATABASE_URL configured' : 'DATABASE_URL missing in .env',
-  },
-  aws: {
-    label: 'AWS / Bedrock & S3',
-    description: (info) => {
-      if (info.status !== 'configured') return 'AWS credentials missing in .env'
-      const bucket = info.s3_bucket_configured ? 'S3 bucket configured' : 'S3 bucket missing'
-      return `Region ${info.region || 'unset'} · ${bucket}`
-    },
-  },
-  pinecone: {
-    label: 'Pinecone Vector Store',
-    description: (info) =>
-      info.status === 'configured'
-        ? `Index ${info.index || 'unset'}`
-        : 'PINECONE_API_KEY or index missing in .env',
-  },
-  observability: {
-    label: 'Observability (Rius)',
-    description: (info) =>
-      info.status === 'enabled' ? 'Telemetry enabled' : 'Disabled (no API key or kill switch)',
-  },
+const API = {
+  health: '/api/health',
+  chat: '/api/chat',
+  conversations: '/api/conversations',
+  documents: '/api/documents',
 }
 
-const BADGE_STYLES = {
-  ok: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
-  configured: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
-  enabled: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
-  degraded: 'bg-amber-50 text-amber-700 ring-amber-600/20',
-  disabled: 'bg-slate-100 text-slate-600 ring-slate-500/20',
-  missing: 'bg-amber-50 text-amber-700 ring-amber-600/20',
-  error: 'bg-rose-50 text-rose-700 ring-rose-600/20',
+function formatRelativeTime(iso) {
+  if (!iso) return ''
+  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
+  if (diffSec < 60) return 'just now'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`
+  return new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' })
 }
 
-const DOT_STYLES = {
-  ok: 'bg-emerald-500',
-  configured: 'bg-emerald-500',
-  enabled: 'bg-emerald-500',
-  degraded: 'bg-amber-500',
-  disabled: 'bg-slate-400',
-  missing: 'bg-amber-500',
-  error: 'bg-rose-500',
+function StatusDot({ status }) {
+  const color =
+    status === 'ok' || status === 'ready' || status === 'configured' || status === 'enabled'
+      ? 'bg-emerald-500'
+      : status === 'degraded' || status === 'pending' || status === 'processing' || status === 'missing'
+        ? 'bg-amber-500'
+        : status === 'disabled'
+          ? 'bg-zinc-400'
+          : 'bg-rose-500'
+  return <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${color}`} aria-hidden="true" />
 }
 
-function formatUptime(seconds) {
-  if (typeof seconds !== 'number' || Number.isNaN(seconds)) return '—'
-  const total = Math.max(0, Math.floor(seconds))
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  if (h > 0) return `${h}h ${m}m ${s}s`
-  if (m > 0) return `${m}m ${s}s`
-  return `${s}s`
-}
-
-function formatTime(date) {
-  if (!date) return '—'
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-}
-
-function StatusBadge({ status, label }) {
-  const badgeClass = BADGE_STYLES[status] || BADGE_STYLES.disabled
-  const dotClass = DOT_STYLES[status] || DOT_STYLES.disabled
+function PlusIcon() {
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ring-1 ring-inset ${badgeClass}`}
-    >
-      <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} aria-hidden="true" />
-      {label || status}
-    </span>
+    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M12 5v14M5 12h14" />
+    </svg>
   )
 }
 
-async function requestHealth(signal) {
-  const start = performance.now()
-  const response = await fetch(HEALTH_ENDPOINT, {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-    signal,
-  })
-  const elapsed = Math.round(performance.now() - start)
-  if (!response.ok) {
-    throw new Error(`API returned HTTP ${response.status}`)
+function PaperclipIcon() {
+  return (
+    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"
+      />
+    </svg>
+  )
+}
+
+function SendIcon() {
+  return (
+    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M5 12h14M13 5l7 7-7 7" />
+    </svg>
+  )
+}
+
+function TrashIcon() {
+  return (
+    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"
+      />
+    </svg>
+  )
+}
+
+function FileIcon() {
+  return (
+    <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"
+      />
+      <path strokeLinecap="round" strokeLinejoin="round" d="M14 2v6h6" />
+    </svg>
+  )
+}
+
+function SidebarIcon() {
+  return (
+    <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+    </svg>
+  )
+}
+
+function RefreshIcon() {
+  return (
+    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M23 4v6h-6M1 20v-6h6" />
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"
+      />
+    </svg>
+  )
+}
+
+async function fetchJson(url, options) {
+  const res = await fetch(url, options)
+  let body = null
+  try {
+    body = await res.json()
+  } catch {
+    // non-JSON response
   }
-  const payload = await response.json()
-  return { payload, elapsed }
+  if (!res.ok) {
+    throw new Error(body?.detail || `Request failed (${res.status})`)
+  }
+  return body
 }
 
 function App() {
-  const [data, setData] = useState(null)
-  const [error, setError] = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [latencyMs, setLatencyMs] = useState(null)
-  const [lastChecked, setLastChecked] = useState(null)
-  const [autoRefresh, setAutoRefresh] = useState(true)
-  const [showRaw, setShowRaw] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [activePanel, setActivePanel] = useState('chat') // 'chat' | 'documents' | 'health'
 
-  const applySuccess = useCallback(({ payload, elapsed }) => {
-    setData(payload)
-    setError(null)
-    setLatencyMs(elapsed)
-    setLastChecked(new Date())
-  }, [])
+  // Chat state
+  const [conversations, setConversations] = useState([])
+  const [activeConvId, setActiveConvId] = useState(null)
+  const [messages, setMessages] = useState([])
+  const [input, setInput] = useState('')
+  const [sending, setSending] = useState(false)
+  const [chatError, setChatError] = useState(null)
 
-  const applyError = useCallback((err) => {
-    if (err.name === 'AbortError') return
-    setData(null)
-    setError(err.message || 'Unable to reach the health endpoint')
-    setLatencyMs(null)
-    setLastChecked(new Date())
-  }, [])
+  // Documents state
+  const [documents, setDocuments] = useState([])
+  const [uploading, setUploading] = useState(false)
+  const [updatingDocId, setUpdatingDocId] = useState(null)
+  const [docNotice, setDocNotice] = useState(null)
 
-  const checkHealth = useCallback(async () => {
-    setLoading(true)
+  // Health state
+  const [health, setHealth] = useState(null)
+  const [healthError, setHealthError] = useState(null)
+
+  const fileInputRef = useRef(null)
+  const updateInputRef = useRef(null)
+  const pendingUpdateDocId = useRef(null)
+  const messagesEndRef = useRef(null)
+  const textareaRef = useRef(null)
+
+  const loadConversations = useCallback(async () => {
     try {
-      const result = await requestHealth()
-      applySuccess(result)
-    } catch (err) {
-      applyError(err)
-    } finally {
-      setLoading(false)
+      const data = await fetchJson(API.conversations)
+      setConversations(data.conversations || [])
+    } catch {
+      // keep silent in sidebar if DB is temporarily unreachable
     }
-  }, [applySuccess, applyError])
+  }, [])
+
+  const loadDocuments = useCallback(async () => {
+    try {
+      const data = await fetchJson(API.documents)
+      setDocuments(data.documents || [])
+    } catch {
+      // keep silent on initial load
+    }
+  }, [])
+
+  const loadHealth = useCallback(async () => {
+    try {
+      const data = await fetchJson(API.health, { cache: 'no-store' })
+      setHealth(data)
+      setHealthError(null)
+    } catch (err) {
+      setHealth(null)
+      setHealthError(err.message || 'Unreachable')
+    }
+  }, [])
 
   useEffect(() => {
-    const controller = new AbortController()
-    requestHealth(controller.signal)
-      .then((result) => {
-        if (!controller.signal.aborted) applySuccess(result)
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) applyError(err)
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
-      })
-    return () => controller.abort()
-  }, [applySuccess, applyError])
+    let cancelled = false
+    Promise.allSettled([
+      fetchJson(API.conversations),
+      fetchJson(API.documents),
+      fetchJson(API.health, { cache: 'no-store' }),
+    ]).then(([convRes, docRes, healthRes]) => {
+      if (cancelled) return
+      if (convRes.status === 'fulfilled') setConversations(convRes.value.conversations || [])
+      if (docRes.status === 'fulfilled') setDocuments(docRes.value.documents || [])
+      if (healthRes.status === 'fulfilled') {
+        setHealth(healthRes.value)
+        setHealthError(null)
+      } else {
+        setHealthError(healthRes.reason?.message || 'Unreachable')
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
-    if (!autoRefresh) return undefined
-    const id = setInterval(() => {
-      requestHealth()
-        .then(applySuccess)
-        .catch(applyError)
-        .finally(() => setLoading(false))
-    }, REFRESH_INTERVAL_MS)
-    return () => clearInterval(id)
-  }, [autoRefresh, applySuccess, applyError])
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages, sending])
 
-  const overallStatus = error
-    ? 'error'
-    : data?.status === 'ok'
-      ? 'ok'
-      : data?.status === 'degraded'
-        ? 'degraded'
-        : 'disabled'
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [input])
 
-  const overallLabel = error
-    ? 'Unreachable'
-    : data?.status === 'ok'
-      ? 'Operational'
-      : data?.status === 'degraded'
-        ? 'Degraded'
-        : 'Checking...'
+  const handleNewChat = () => {
+    setActiveConvId(null)
+    setMessages([])
+    setChatError(null)
+    setActivePanel('chat')
+    textareaRef.current?.focus()
+  }
 
-  const checkEntries = data?.checks ? Object.entries(data.checks) : []
+  const handleSelectConversation = async (convId) => {
+    setActiveConvId(convId)
+    setActivePanel('chat')
+    setChatError(null)
+    try {
+      const data = await fetchJson(`${API.conversations}/${convId}/messages`)
+      setMessages(data.messages || [])
+    } catch (err) {
+      setChatError(err.message)
+    }
+  }
+
+  const handleDeleteConversation = async (e, convId) => {
+    e.stopPropagation()
+    try {
+      await fetchJson(`${API.conversations}/${convId}`, { method: 'DELETE' })
+      setConversations((prev) => prev.filter((c) => c.conversation_id !== convId))
+      if (activeConvId === convId) {
+        handleNewChat()
+      }
+    } catch (err) {
+      setChatError(err.message)
+    }
+  }
+
+  const sendMessage = async (textOverride) => {
+    const question = (textOverride ?? input).trim()
+    if (!question || sending) return
+
+    setInput('')
+    setChatError(null)
+    setActivePanel('chat')
+    setMessages((prev) => [...prev, { role: 'user', content: question }])
+    setSending(true)
+
+    try {
+      const data = await fetchJson(API.chat, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question,
+          conversation_id: activeConvId,
+        }),
+      })
+      setActiveConvId(data.conversation_id)
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: data.answer,
+          sources: data.sources || [],
+          status: data.status,
+        },
+      ])
+      loadConversations()
+    } catch (err) {
+      setChatError(err.message)
+      setMessages((prev) => prev.slice(0, -1))
+      setInput(question)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const handleUploadFile = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+
+    setUploading(true)
+    setDocNotice(null)
+
+    const formData = new FormData()
+    formData.append('file', file)
+
+    try {
+      const created = await fetchJson(API.documents, {
+        method: 'POST',
+        body: formData,
+      })
+      const statusText =
+        created.status === 'ready'
+          ? `Uploaded & indexed "${created.title}" (v${created.current_version}).`
+          : `Uploaded "${created.title}", ingestion ${created.status}${created.ingestion_error ? `: ${created.ingestion_error}` : '.'}`
+      setDocNotice({
+        type: created.status === 'ready' ? 'success' : 'error',
+        text: statusText,
+      })
+      loadDocuments()
+    } catch (err) {
+      setDocNotice({ type: 'error', text: err.message })
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const triggerUpdateDocument = (docId) => {
+    pendingUpdateDocId.current = docId
+    updateInputRef.current?.click()
+  }
+
+  const handleUpdateFile = async (event) => {
+    const file = event.target.files?.[0]
+    const docId = pendingUpdateDocId.current
+    event.target.value = ''
+    pendingUpdateDocId.current = null
+    if (!file || !docId) return
+
+    setUpdatingDocId(docId)
+    setDocNotice(null)
+
+    const formData = new FormData()
+    formData.append('file', file)
+
+    try {
+      const updated = await fetchJson(`${API.documents}/${docId}`, {
+        method: 'PUT',
+        body: formData,
+      })
+      setDocNotice({
+        type: updated.status === 'ready' ? 'success' : 'error',
+        text:
+          updated.status === 'ready'
+            ? `Updated "${updated.title}" to v${updated.current_version} and re-indexed.`
+            : `Updated "${updated.title}" to v${updated.current_version}, ingestion ${updated.status}.`,
+      })
+      loadDocuments()
+    } catch (err) {
+      setDocNotice({ type: 'error', text: err.message })
+    } finally {
+      setUpdatingDocId(null)
+    }
+  }
+
+  const handleRetireDocument = async (docId) => {
+    try {
+      await fetchJson(`${API.documents}/${docId}`, { method: 'DELETE' })
+      setDocuments((prev) => prev.filter((d) => d.id !== docId))
+    } catch (err) {
+      setDocNotice({ type: 'error', text: err.message })
+    }
+  }
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      sendMessage()
+    }
+  }
+
+  const healthStatus = healthError ? 'error' : health?.status || 'disabled'
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <main className="mx-auto max-w-3xl px-4 py-12 sm:px-6">
-        {/* Header */}
-        <header className="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Arvix</h1>
-              <StatusBadge status={overallStatus} label={overallLabel} />
-            </div>
-            <p className="mt-1 text-sm text-slate-500">
-              System health &amp; configuration status for{' '}
-              <code className="rounded bg-slate-200/70 px-1.5 py-0.5 text-xs text-slate-700">
-                {HEALTH_ENDPOINT}
-              </code>
-            </p>
-          </div>
+    <div className="flex h-screen overflow-hidden bg-white text-zinc-900">
+      {/* Hidden file inputs */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.docx,.txt,.md"
+        className="hidden"
+        onChange={handleUploadFile}
+      />
+      <input
+        ref={updateInputRef}
+        type="file"
+        accept=".pdf,.docx,.txt,.md"
+        className="hidden"
+        onChange={handleUpdateFile}
+      />
 
-          <div className="flex items-center gap-3">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 select-none">
-              <input
-                type="checkbox"
-                checked={autoRefresh}
-                onChange={(e) => setAutoRefresh(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
-              />
-              Auto-refresh (30s)
-            </label>
-            <button
-              type="button"
-              onClick={() => checkHealth()}
-              disabled={loading}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {loading ? 'Checking…' : 'Refresh'}
-            </button>
-          </div>
-        </header>
-
-        {/* Summary Metrics */}
-        <section className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-            <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-              API Status
-            </p>
-            <p className="mt-2 text-lg font-semibold text-slate-900">{overallLabel}</p>
-            <p className="mt-0.5 text-xs text-slate-500">{data?.service || 'Arvix RAG API'}</p>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-            <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Uptime</p>
-            <p className="mt-2 text-lg font-semibold tabular-nums text-slate-900">
-              {formatUptime(data?.uptime_seconds)}
-            </p>
-            <p className="mt-0.5 text-xs text-slate-500">Since process start</p>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-            <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-              Response Time
-            </p>
-            <p className="mt-2 text-lg font-semibold tabular-nums text-slate-900">
-              {latencyMs !== null ? `${latencyMs} ms` : '—'}
-            </p>
-            <p className="mt-0.5 text-xs text-slate-500">Last checked {formatTime(lastChecked)}</p>
-          </div>
-        </section>
-
-        {/* Error Banner */}
-        {error && (
-          <section
-            role="alert"
-            className="mt-6 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
+      {/* Left Sidebar (ChatGPT-style light theme) */}
+      <aside
+        className={`${
+          sidebarOpen ? 'w-64' : 'w-0'
+        } flex shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-[#f9f9f9] transition-all duration-200`}
+      >
+        <div className="flex items-center justify-between px-3 py-3">
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="flex flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-semibold text-zinc-900 transition hover:bg-zinc-200/70"
           >
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <p className="font-medium">Unable to reach backend health endpoint</p>
-                <p className="mt-0.5 text-xs text-rose-700">
-                  {error}. Make sure the FastAPI server is running on port 8000:{' '}
-                  <code className="rounded bg-rose-100 px-1.5 py-0.5 font-mono">
-                    uvicorn src.main:app --reload
-                  </code>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => checkHealth()}
-                className="shrink-0 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
-              >
-                Retry
-              </button>
-            </div>
-          </section>
-        )}
+            <img
+              src="/logo.png"
+              alt="Arvix logo"
+              className="h-6 w-6 rounded-md object-contain"
+            />
+            <span className="truncate">Arvix</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+            title="Close sidebar"
+          >
+            <SidebarIcon />
+          </button>
+        </div>
 
-        {/* Component Checks */}
-        <section className="mt-6 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-          <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-            <h2 className="text-sm font-semibold text-slate-900">Service Checks</h2>
-            <span className="text-xs text-slate-500">
-              Configuration readiness (no secrets exposed)
-            </span>
-          </div>
+        {/* New Chat Button */}
+        <div className="px-3 pb-3">
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="flex w-full items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-800 shadow-xs transition hover:bg-zinc-100"
+          >
+            <PlusIcon />
+            New Chat
+          </button>
+        </div>
 
-          {checkEntries.length === 0 ? (
-            <div className="px-5 py-8 text-center text-sm text-slate-500">
-              {loading ? 'Loading service checks…' : 'No health data available.'}
-            </div>
+        {/* Chat History */}
+        <div className="flex-1 overflow-y-auto px-2 pb-3">
+          <p className="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Chat History
+          </p>
+          {conversations.length === 0 ? (
+            <p className="px-2.5 py-2 text-xs text-zinc-400">No conversations yet.</p>
           ) : (
-            <ul className="divide-y divide-slate-100">
-              {checkEntries.map(([key, info]) => {
-                const meta = CHECK_META[key]
+            <ul className="space-y-0.5">
+              {conversations.map((conv) => {
+                const isActive = activePanel === 'chat' && activeConvId === conv.conversation_id
                 return (
-                  <li key={key} className="flex items-center justify-between gap-4 px-5 py-3.5">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900">{meta?.label || key}</p>
-                      <p className="truncate text-xs text-slate-500">
-                        {meta ? meta.description(info) : JSON.stringify(info)}
-                      </p>
-                    </div>
-                    <StatusBadge status={info.status} />
+                  <li key={conv.conversation_id}>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectConversation(conv.conversation_id)}
+                      className={`group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition ${
+                        isActive
+                          ? 'bg-zinc-200 font-medium text-zinc-900'
+                          : 'text-zinc-700 hover:bg-zinc-200/60 hover:text-zinc-900'
+                      }`}
+                    >
+                      <span className="truncate">{conv.title || 'New Chat'}</span>
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => handleDeleteConversation(e, conv.conversation_id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleDeleteConversation(e, conv.conversation_id)
+                        }}
+                        className="shrink-0 rounded p-1 text-zinc-400 opacity-0 transition hover:bg-zinc-300/60 hover:text-rose-600 group-hover:opacity-100"
+                        title="Delete chat"
+                      >
+                        <TrashIcon />
+                      </span>
+                    </button>
                   </li>
                 )
               })}
             </ul>
           )}
-        </section>
+        </div>
 
-        {/* Raw JSON Toggle */}
-        {data && (
-          <section className="mt-6">
+        {/* Sidebar Footer: Documents & Health */}
+        <div className="space-y-1 border-t border-zinc-200 p-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setActivePanel(activePanel === 'documents' ? 'chat' : 'documents')
+              loadDocuments()
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+              activePanel === 'documents'
+                ? 'bg-zinc-200 text-zinc-900'
+                : 'text-zinc-700 hover:bg-zinc-200/60'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <FileIcon />
+              Documents
+            </span>
+            <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 text-[10px] tabular-nums text-zinc-600">
+              {documents.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActivePanel(activePanel === 'health' ? 'chat' : 'health')
+              loadHealth()
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+              activePanel === 'health'
+                ? 'bg-zinc-200 text-zinc-900'
+                : 'text-zinc-700 hover:bg-zinc-200/60'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <StatusDot status={healthStatus} />
+              System Health
+            </span>
+            <span className="text-[10px] capitalize text-zinc-500">
+              {healthError ? 'offline' : health?.status || '...'}
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex min-w-0 flex-1 flex-col bg-white">
+        {/* Top Bar */}
+        <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-200 bg-white px-4">
+          <div className="flex items-center gap-2.5">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                title="Open sidebar"
+              >
+                <SidebarIcon />
+              </button>
+            )}
+            <h1 className="text-sm font-semibold text-zinc-900">
+              {activePanel === 'documents'
+                ? 'Knowledge Base Documents'
+                : activePanel === 'health'
+                  ? 'System Health'
+                  : 'Arvix Assistant'}
+            </h1>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-xs transition hover:bg-zinc-50 disabled:opacity-50"
+          >
+            <PaperclipIcon />
+            {uploading ? 'Uploading…' : 'Upload Document'}
+          </button>
+        </header>
+
+        {/* Upload Notice Banner */}
+        {docNotice && (
+          <div
+            className={`mx-4 mt-3 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs ${
+              docNotice.type === 'success'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-rose-200 bg-rose-50 text-rose-700'
+            }`}
+          >
+            <span>{docNotice.text}</span>
             <button
               type="button"
-              onClick={() => setShowRaw((prev) => !prev)}
-              className="text-xs font-medium text-slate-600 underline-offset-4 hover:text-slate-900 hover:underline"
+              onClick={() => setDocNotice(null)}
+              className="text-xs opacity-70 hover:opacity-100"
             >
-              {showRaw ? 'Hide raw response' : 'View raw JSON response'}
+              Dismiss
             </button>
-            {showRaw && (
-              <pre className="mt-2 overflow-x-auto rounded-xl border border-slate-200 bg-slate-900 p-4 text-xs leading-relaxed text-slate-100">
-                {JSON.stringify(data, null, 2)}
-              </pre>
-            )}
-          </section>
+          </div>
         )}
-      </main>
+
+        {/* Active View */}
+        {activePanel === 'documents' ? (
+          <main className="flex-1 overflow-y-auto px-4 py-6">
+            <div className="mx-auto max-w-3xl">
+              <div className="mb-4 flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-semibold text-zinc-900">Uploaded Documents</h2>
+                  <p className="text-xs text-zinc-500">
+                    Upload PDF, DOCX, TXT, or MD files. Use Update to upload a newer version and
+                    re-index it.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadDocuments}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+                >
+                  <RefreshIcon />
+                  Refresh
+                </button>
+              </div>
+
+              {documents.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50 p-10 text-center">
+                  <p className="text-sm text-zinc-600">No documents uploaded yet.</p>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700"
+                  >
+                    <PaperclipIcon />
+                    Upload your first document
+                  </button>
+                </div>
+              ) : (
+                <ul className="space-y-2.5">
+                  {documents.map((doc) => (
+                    <li
+                      key={doc.id}
+                      className="flex flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <StatusDot status={doc.status} />
+                          <p className="truncate text-sm font-medium text-zinc-900">{doc.title}</p>
+                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 ring-1 ring-inset ring-zinc-200">
+                            v{doc.current_version}
+                          </span>
+                        </div>
+                        <p className="mt-1 truncate text-xs text-zinc-500">
+                          Status: <span className="capitalize">{doc.status}</span> ·{' '}
+                          {formatRelativeTime(doc.created_at)}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => triggerUpdateDocument(doc.id)}
+                          disabled={updatingDocId === doc.id}
+                          className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                        >
+                          {updatingDocId === doc.id ? 'Updating…' : 'Update File'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRetireDocument(doc.id)}
+                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                          title="Retire document"
+                        >
+                          <TrashIcon />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </main>
+        ) : activePanel === 'health' ? (
+          <main className="flex-1 overflow-y-auto px-4 py-6">
+            <div className="mx-auto max-w-2xl">
+              <div className="mb-4 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <StatusDot status={healthStatus} />
+                  <h2 className="text-lg font-semibold text-zinc-900">API &amp; Service Health</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadHealth}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+                >
+                  <RefreshIcon />
+                  Refresh
+                </button>
+              </div>
+
+              {healthError ? (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+                  Backend unreachable: {healthError}
+                </div>
+              ) : health ? (
+                <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xs">
+                  <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50 px-4 py-3 text-xs text-zinc-500">
+                    <span>{health.service}</span>
+                    <span>Uptime: {Math.floor(health.uptime_seconds || 0)}s</span>
+                  </div>
+                  <ul className="divide-y divide-zinc-100">
+                    {Object.entries(health.checks || {}).map(([key, info]) => (
+                      <li key={key} className="flex items-center justify-between px-4 py-3 text-sm">
+                        <span className="capitalize text-zinc-800">{key}</span>
+                        <span className="inline-flex items-center gap-2 text-xs capitalize text-zinc-600">
+                          <StatusDot status={info.status} />
+                          {info.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-sm text-zinc-500">Checking health…</p>
+              )}
+            </div>
+          </main>
+        ) : (
+          /* Chat View */
+          <main className="flex flex-1 flex-col overflow-hidden bg-white">
+            <div className="flex-1 overflow-y-auto px-4 py-6">
+              {messages.length === 0 ? (
+                /* Welcome Message with Interactive Robot */
+                <div className="mx-auto flex h-full max-w-2xl flex-col items-center justify-center text-center">
+                  <RobotCanvas />
+                  <h2 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900">
+                    Welcome to Arvix
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm text-zinc-500">
+                    Upload your documents and ask questions. Arvix retrieves authorized evidence and
+                    answers with source citations.
+                  </p>
+                </div>
+              ) : (
+                /* Message Thread */
+                <div className="mx-auto max-w-3xl space-y-6">
+                  {messages.map((msg, idx) => (
+                    <div
+                      key={`${msg.role}-${idx}`}
+                      className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                    >
+                      {msg.role === 'user' ? (
+                        <div className="max-w-[80%] rounded-2xl bg-zinc-100 px-4 py-2.5 text-sm leading-relaxed text-zinc-900">
+                          {msg.content}
+                        </div>
+                      ) : (
+                        <div className="max-w-[88%] space-y-2.5">
+                          <div className="flex items-start gap-3">
+                            <img
+                              src="/logo.png"
+                              alt="Arvix"
+                              className="mt-0.5 h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-zinc-200"
+                            />
+                            <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-800">
+                              {msg.content}
+                            </div>
+                          </div>
+
+                          {msg.sources?.length > 0 && (
+                            <div className="ml-10 flex flex-wrap gap-2">
+                              {msg.sources.map((src) => (
+                                <div
+                                  key={`${src.document_id}-${src.index}`}
+                                  className="max-w-xs rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-700"
+                                  title={src.excerpt}
+                                >
+                                  <span className="font-semibold text-emerald-600">
+                                    [{src.index}]
+                                  </span>{' '}
+                                  <span className="truncate">{src.title || 'Document'}</span>
+                                  {src.page ? (
+                                    <span className="text-zinc-400"> · p.{src.page}</span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {sending && (
+                    <div className="flex items-start gap-3">
+                      <img
+                        src="/logo.png"
+                        alt="Arvix"
+                        className="h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-zinc-200"
+                      />
+                      <div className="py-1.5 text-sm text-zinc-500">Thinking…</div>
+                    </div>
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+              )}
+            </div>
+
+            {/* Chat Error */}
+            {chatError && (
+              <div className="mx-auto mb-2 w-full max-w-3xl px-4">
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
+                  {chatError}
+                </div>
+              </div>
+            )}
+
+            {/* Chat Composer */}
+            <div className="shrink-0 bg-white px-4 pb-5 pt-2">
+              <div className="mx-auto max-w-3xl">
+                <div className="flex items-end gap-2 rounded-2xl border border-zinc-300 bg-white px-3 py-2.5 shadow-sm focus-within:border-zinc-400 focus-within:ring-2 focus-within:ring-zinc-100">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={uploading}
+                    className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+                    title="Upload document (PDF, DOCX, TXT, MD)"
+                  >
+                    <PaperclipIcon />
+                  </button>
+
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    placeholder="Ask Arvix anything about your documents…"
+                    className="max-h-40 flex-1 resize-none bg-transparent py-1 text-sm text-zinc-900 placeholder-zinc-400 outline-none"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => sendMessage()}
+                    disabled={!input.trim() || sending}
+                    className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white transition hover:bg-zinc-700 disabled:bg-zinc-200 disabled:text-zinc-400"
+                    title="Send message"
+                  >
+                    <SendIcon />
+                  </button>
+                </div>
+                <p className="mt-2 text-center text-[11px] text-zinc-400">
+                  Press Enter to send, Shift+Enter for a new line · Supports PDF, DOCX, TXT, MD
+                </p>
+              </div>
+            </div>
+          </main>
+        )}
+      </div>
     </div>
   )
 }
