@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -98,6 +98,7 @@ def parse_groups(raw: Optional[str], fallback: tuple[str, ...]) -> list[str]:
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
     conversation_id: Optional[uuid.UUID] = None
+    mode: Literal['auto', 'rag', 'chat'] = 'auto'
 
 
 @app.get('/api/health')
@@ -161,7 +162,7 @@ def chat_route(body: ChatRequest, p: Principal = Depends(get_principal)):
         raise HTTPException(status_code=503, detail=f'Database error loading history: {exc}')
 
     try:
-        result = rag_chat(p, question, hist)
+        result = rag_chat(p, question, hist, mode=body.mode)
     except HTTPException:
         raise
     except Exception as exc:
@@ -179,6 +180,8 @@ def chat_route(body: ChatRequest, p: Principal = Depends(get_principal)):
                 {
                     'conversation_id': str(conv_id),
                     'status': result.get('status', 'answered'),
+                    'intent': result.get('intent', 'rag'),
+                    'mode': body.mode,
                     'sources': len(result.get('sources', [])),
                 },
             )
@@ -190,6 +193,7 @@ def chat_route(body: ChatRequest, p: Principal = Depends(get_principal)):
         'answer': result['answer'],
         'sources': result.get('sources', []),
         'status': result.get('status', 'answered'),
+        'intent': result.get('intent', 'rag'),
     }
 
 

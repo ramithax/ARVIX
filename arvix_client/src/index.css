@@ -8,3 +8,31 @@ code,
 pre {
     font-family: 'JetBrains Mono', monospace;
 }
+
+@keyframes arvix-indeterminate {
+    0% {
+        transform: translateX(-100%);
+    }
+    100% {
+        transform: translateX(300%);
+    }
+}
+
+.animate-arvix-indeterminate {
+    animation: arvix-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes arvix-toast-in {
+    from {
+        opacity: 0;
+        transform: translateY(-8px) scale(0.98);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+
+.animate-arvix-toast {
+    animation: arvix-toast-in 180ms ease-out;
+}

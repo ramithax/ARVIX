@@ -104,6 +104,61 @@ function RefreshIcon() {
   )
 }
 
+function SpinnerIcon() {
+  return (
+    <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+      <circle
+        className="opacity-25"
+        cx="12"
+        cy="12"
+        r="10"
+        stroke="currentColor"
+        strokeWidth="3"
+      />
+      <path
+        className="opacity-75"
+        fill="currentColor"
+        d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"
+      />
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M18 6L6 18M6 6l12 12" />
+    </svg>
+  )
+}
+
+function uploadWithProgress(url, method, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, url)
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        onProgress(Math.round((event.loaded / event.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      let body = null
+      try {
+        body = JSON.parse(xhr.responseText)
+      } catch {
+        // non-JSON response
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(body)
+      } else {
+        reject(new Error(body?.detail || `Request failed (${xhr.status})`))
+      }
+    }
+    xhr.onerror = () => reject(new Error('Network error while uploading file'))
+    xhr.send(formData)
+  })
+}
+
 async function fetchJson(url, options) {
   const res = await fetch(url, options)
   let body = null
@@ -127,14 +182,34 @@ function App() {
   const [activeConvId, setActiveConvId] = useState(null)
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
+  const [chatMode, setChatMode] = useState('auto') // 'auto' | 'rag' | 'chat'
   const [sending, setSending] = useState(false)
   const [chatError, setChatError] = useState(null)
 
   // Documents state
   const [documents, setDocuments] = useState([])
   const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadLabel, setUploadLabel] = useState('')
   const [updatingDocId, setUpdatingDocId] = useState(null)
-  const [docNotice, setDocNotice] = useState(null)
+  const [toast, setToast] = useState(null)
+
+  const toastTimerRef = useRef(null)
+
+  const showToast = useCallback((type, text) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    setToast({ id: Date.now(), type, text })
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null)
+      toastTimerRef.current = null
+    }, 3000)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    }
+  }, [])
 
   // Health state
   const [health, setHealth] = useState(null)
@@ -228,16 +303,17 @@ function App() {
     }
   }
 
-  const handleDeleteConversation = async (e, convId) => {
-    e.stopPropagation()
+  const handleDeleteConversation = async (convId) => {
     try {
       await fetchJson(`${API.conversations}/${convId}`, { method: 'DELETE' })
       setConversations((prev) => prev.filter((c) => c.conversation_id !== convId))
       if (activeConvId === convId) {
         handleNewChat()
       }
+      await loadConversations()
+      showToast('success', 'Conversation deleted.')
     } catch (err) {
-      setChatError(err.message)
+      showToast('error', err.message || 'Failed to delete conversation.')
     }
   }
 
@@ -258,6 +334,7 @@ function App() {
         body: JSON.stringify({
           question,
           conversation_id: activeConvId,
+          mode: chatMode,
         }),
       })
       setActiveConvId(data.conversation_id)
@@ -268,6 +345,7 @@ function App() {
           content: data.answer,
           sources: data.sources || [],
           status: data.status,
+          intent: data.intent,
         },
       ])
       loadConversations()
@@ -286,29 +364,31 @@ function App() {
     if (!file) return
 
     setUploading(true)
-    setDocNotice(null)
+    setUploadProgress(0)
+    setUploadLabel(`Uploading ${file.name}…`)
 
     const formData = new FormData()
     formData.append('file', file)
 
     try {
-      const created = await fetchJson(API.documents, {
-        method: 'POST',
-        body: formData,
+      const created = await uploadWithProgress(API.documents, 'POST', formData, (pct) => {
+        setUploadProgress(pct)
+        if (pct >= 100) {
+          setUploadLabel(`Indexing ${file.name}…`)
+        }
       })
       const statusText =
         created.status === 'ready'
           ? `Uploaded & indexed "${created.title}" (v${created.current_version}).`
           : `Uploaded "${created.title}", ingestion ${created.status}${created.ingestion_error ? `: ${created.ingestion_error}` : '.'}`
-      setDocNotice({
-        type: created.status === 'ready' ? 'success' : 'error',
-        text: statusText,
-      })
-      loadDocuments()
+      showToast(created.status === 'ready' ? 'success' : 'error', statusText)
+      await loadDocuments()
     } catch (err) {
-      setDocNotice({ type: 'error', text: err.message })
+      showToast('error', err.message)
     } finally {
       setUploading(false)
+      setUploadProgress(0)
+      setUploadLabel('')
     }
   }
 
@@ -325,28 +405,39 @@ function App() {
     if (!file || !docId) return
 
     setUpdatingDocId(docId)
-    setDocNotice(null)
+    setUploading(true)
+    setUploadProgress(0)
+    setUploadLabel(`Updating ${file.name}…`)
 
     const formData = new FormData()
     formData.append('file', file)
 
     try {
-      const updated = await fetchJson(`${API.documents}/${docId}`, {
-        method: 'PUT',
-        body: formData,
-      })
-      setDocNotice({
-        type: updated.status === 'ready' ? 'success' : 'error',
-        text:
-          updated.status === 'ready'
-            ? `Updated "${updated.title}" to v${updated.current_version} and re-indexed.`
-            : `Updated "${updated.title}" to v${updated.current_version}, ingestion ${updated.status}.`,
-      })
-      loadDocuments()
+      const updated = await uploadWithProgress(
+        `${API.documents}/${docId}`,
+        'PUT',
+        formData,
+        (pct) => {
+          setUploadProgress(pct)
+          if (pct >= 100) {
+            setUploadLabel(`Re-indexing ${file.name}…`)
+          }
+        },
+      )
+      showToast(
+        updated.status === 'ready' ? 'success' : 'error',
+        updated.status === 'ready'
+          ? `Updated "${updated.title}" to v${updated.current_version} and re-indexed.`
+          : `Updated "${updated.title}" to v${updated.current_version}, ingestion ${updated.status}.`,
+      )
+      await loadDocuments()
     } catch (err) {
-      setDocNotice({ type: 'error', text: err.message })
+      showToast('error', err.message)
     } finally {
       setUpdatingDocId(null)
+      setUploading(false)
+      setUploadProgress(0)
+      setUploadLabel('')
     }
   }
 
@@ -354,8 +445,10 @@ function App() {
     try {
       await fetchJson(`${API.documents}/${docId}`, { method: 'DELETE' })
       setDocuments((prev) => prev.filter((d) => d.id !== docId))
+      await loadDocuments()
+      showToast('success', 'Document removed.')
     } catch (err) {
-      setDocNotice({ type: 'error', text: err.message })
+      showToast('error', err.message || 'Failed to delete document.')
     }
   }
 
@@ -439,29 +532,26 @@ function App() {
               {conversations.map((conv) => {
                 const isActive = activePanel === 'chat' && activeConvId === conv.conversation_id
                 return (
-                  <li key={conv.conversation_id}>
+                  <li key={conv.conversation_id} className="group relative flex items-center">
                     <button
                       type="button"
                       onClick={() => handleSelectConversation(conv.conversation_id)}
-                      className={`group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition ${
+                      className={`w-full rounded-lg py-2 pl-2.5 pr-8 text-left text-sm transition ${
                         isActive
                           ? 'bg-zinc-200 font-medium text-zinc-900'
                           : 'text-zinc-700 hover:bg-zinc-200/60 hover:text-zinc-900'
                       }`}
                     >
-                      <span className="truncate">{conv.title || 'New Chat'}</span>
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        onClick={(e) => handleDeleteConversation(e, conv.conversation_id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleDeleteConversation(e, conv.conversation_id)
-                        }}
-                        className="shrink-0 rounded p-1 text-zinc-400 opacity-0 transition hover:bg-zinc-300/60 hover:text-rose-600 group-hover:opacity-100"
-                        title="Delete chat"
-                      >
-                        <TrashIcon />
-                      </span>
+                      <span className="block truncate">{conv.title || 'New Chat'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteConversation(conv.conversation_id)}
+                      className="absolute right-1.5 rounded p-1 text-zinc-400 opacity-0 transition hover:bg-zinc-300/70 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100"
+                      title="Delete chat"
+                      aria-label="Delete chat"
+                    >
+                      <TrashIcon />
                     </button>
                   </li>
                 )
@@ -519,7 +609,7 @@ function App() {
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col bg-white">
         {/* Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-200 bg-white px-4">
+        <header className="flex h-14 shrink-0 items-center border-b border-zinc-200 bg-white px-4">
           <div className="flex items-center gap-2.5">
             {!sidebarOpen && (
               <button
@@ -539,34 +629,32 @@ function App() {
                   : 'Arvix Assistant'}
             </h1>
           </div>
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-xs transition hover:bg-zinc-50 disabled:opacity-50"
-          >
-            <PaperclipIcon />
-            {uploading ? 'Uploading…' : 'Upload Document'}
-          </button>
         </header>
 
-        {/* Upload Notice Banner */}
-        {docNotice && (
+        {/* Auto-dismissing Toast Notification */}
+        {toast && (
           <div
-            className={`mx-4 mt-3 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs ${
-              docNotice.type === 'success'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                : 'border-rose-200 bg-rose-50 text-rose-700'
+            key={toast.id}
+            role="status"
+            aria-live="polite"
+            className={`animate-arvix-toast fixed right-5 top-5 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg ${
+              toast.type === 'success'
+                ? 'border-emerald-200 bg-white text-emerald-800'
+                : 'border-rose-200 bg-white text-rose-700'
             }`}
           >
-            <span>{docNotice.text}</span>
+            <StatusDot status={toast.type === 'success' ? 'ok' : 'error'} />
+            <span className="flex-1">{toast.text}</span>
             <button
               type="button"
-              onClick={() => setDocNotice(null)}
-              className="text-xs opacity-70 hover:opacity-100"
+              onClick={() => {
+                if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+                setToast(null)
+              }}
+              className="rounded p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700"
+              aria-label="Dismiss notification"
             >
-              Dismiss
+              <CloseIcon />
             </button>
           </div>
         )}
@@ -725,22 +813,41 @@ function App() {
                       ) : (
                         <div className="max-w-[88%] space-y-2.5">
                           <div className="flex items-start gap-3">
-                            <img
-                              src="/logo.png"
-                              alt="Arvix"
-                              className="mt-0.5 h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-zinc-200"
-                            />
+                            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white p-1 ring-1 ring-zinc-200 shadow-2xs">
+                              <img
+                                src="/logo.png"
+                                alt="Arvix"
+                                className="h-full w-full object-contain"
+                              />
+                            </span>
                             <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-800">
                               {msg.content}
                             </div>
                           </div>
 
-                          {msg.sources?.length > 0 && (
-                            <div className="ml-10 flex flex-wrap gap-2">
-                              {msg.sources.map((src) => (
+                          {(msg.status === 'answered' ||
+                            msg.status === 'general_chat' ||
+                            msg.status === 'no_evidence') && (
+                            <div className="ml-10 flex flex-wrap items-center gap-2">
+                              {msg.status === 'answered' && (
+                                <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200">
+                                  From Docs
+                                </span>
+                              )}
+                              {msg.status === 'general_chat' && (
+                                <span className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-inset ring-sky-200">
+                                  General Chat
+                                </span>
+                              )}
+                              {msg.status === 'no_evidence' && (
+                                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-200">
+                                  No Document Match
+                                </span>
+                              )}
+                              {msg.sources?.map((src) => (
                                 <div
                                   key={`${src.document_id}-${src.index}`}
-                                  className="max-w-xs rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-700"
+                                  className="max-w-xs rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] text-zinc-700"
                                   title={src.excerpt}
                                 >
                                   <span className="font-semibold text-emerald-600">
@@ -761,11 +868,13 @@ function App() {
 
                   {sending && (
                     <div className="flex items-start gap-3">
-                      <img
-                        src="/logo.png"
-                        alt="Arvix"
-                        className="h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-zinc-200"
-                      />
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white p-1 ring-1 ring-zinc-200 shadow-2xs">
+                        <img
+                          src="/logo.png"
+                          alt="Arvix"
+                          className="h-full w-full object-contain"
+                        />
+                      </span>
                       <div className="py-1.5 text-sm text-zinc-500">Thinking…</div>
                     </div>
                   )}
@@ -786,40 +895,90 @@ function App() {
             {/* Chat Composer */}
             <div className="shrink-0 bg-white px-4 pb-5 pt-2">
               <div className="mx-auto max-w-3xl">
-                <div className="flex items-end gap-2 rounded-2xl border border-zinc-300 bg-white px-3 py-2.5 shadow-sm focus-within:border-zinc-400 focus-within:ring-2 focus-within:ring-zinc-100">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={uploading}
-                    className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
-                    title="Upload document (PDF, DOCX, TXT, MD)"
-                  >
-                    <PaperclipIcon />
-                  </button>
+                <div className="overflow-hidden rounded-2xl border border-zinc-300 bg-white shadow-sm focus-within:border-zinc-400 focus-within:ring-2 focus-within:ring-zinc-100">
+                  {/* Inline Document Upload / Indexing Progress Bar */}
+                  {uploading && (
+                    <div className="border-b border-zinc-100 bg-zinc-50/80 px-3.5 py-2">
+                      <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-zinc-600">
+                        <span className="truncate">{uploadLabel || 'Processing document…'}</span>
+                        <span className="ml-2 shrink-0 tabular-nums text-zinc-500">
+                          {uploadProgress < 100 ? `${uploadProgress}%` : 'Indexing'}
+                        </span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200">
+                        {uploadProgress < 100 ? (
+                          <div
+                            className="h-full rounded-full bg-emerald-500 transition-all duration-150"
+                            style={{ width: `${Math.max(uploadProgress, 8)}%` }}
+                          />
+                        ) : (
+                          <div className="animate-arvix-indeterminate h-full w-1/3 rounded-full bg-emerald-500" />
+                        )}
+                      </div>
+                    </div>
+                  )}
 
-                  <textarea
-                    ref={textareaRef}
-                    rows={1}
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={handleKeyDown}
-                    placeholder="Ask Arvix anything about your documents…"
-                    className="max-h-40 flex-1 resize-none bg-transparent py-1 text-sm text-zinc-900 placeholder-zinc-400 outline-none"
-                  />
+                  <div className="flex items-end gap-2 px-3 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={uploading}
+                      className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-60"
+                      title="Upload document (PDF, DOCX, TXT, MD)"
+                    >
+                      {uploading ? <SpinnerIcon /> : <PaperclipIcon />}
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => sendMessage()}
-                    disabled={!input.trim() || sending}
-                    className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white transition hover:bg-zinc-700 disabled:bg-zinc-200 disabled:text-zinc-400"
-                    title="Send message"
-                  >
-                    <SendIcon />
-                  </button>
+                    <textarea
+                      ref={textareaRef}
+                      rows={1}
+                      value={input}
+                      onChange={(e) => setInput(e.target.value)}
+                      onKeyDown={handleKeyDown}
+                      placeholder="Ask Arvix anything about your documents…"
+                      className="max-h-40 flex-1 resize-none bg-transparent py-1 text-sm text-zinc-900 placeholder-zinc-400 outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => sendMessage()}
+                      disabled={!input.trim() || sending}
+                      className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white transition hover:bg-zinc-700 disabled:bg-zinc-200 disabled:text-zinc-400"
+                      title="Send message"
+                    >
+                      <SendIcon />
+                    </button>
+                  </div>
                 </div>
-                <p className="mt-2 text-center text-[11px] text-zinc-400">
-                  Press Enter to send, Shift+Enter for a new line · Supports PDF, DOCX, TXT, MD
-                </p>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div
+                    className="inline-flex items-center rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 text-[11px]"
+                    role="group"
+                    aria-label="Response mode"
+                  >
+                    {[
+                      { id: 'auto', label: 'Auto' },
+                      { id: 'rag', label: 'Docs' },
+                      { id: 'chat', label: 'Chat' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setChatMode(opt.id)}
+                        className={`rounded-md px-2 py-0.5 font-medium transition ${
+                          chatMode === opt.id
+                            ? 'bg-white text-zinc-900 shadow-2xs ring-1 ring-zinc-200'
+                            : 'text-zinc-500 hover:text-zinc-800'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    Enter to send · Shift+Enter for new line · PDF, DOCX, TXT, MD
+                  </p>
+                </div>
               </div>
             </div>
           </main>
