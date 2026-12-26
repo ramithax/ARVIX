@@ -15,9 +15,9 @@ class Settings(BaseSettings):
     embed_dim: int = 1024
     max_upload_bytes: int = 10485760
     pinecone_api_key: str = ""
-    pinecone_index_name: str = "Arvix-26"
+    pinecone_index_name: str = "arvix-26"
     pinecone_cloud: str = "aws"
-    pinecone_region: str = "ap-southeast-1"
+    pinecone_region: str = "us-east-1"
     pinecone_ready_timeout: int = 180
     min_relevance: float = 0.25
     hitl_enabled: bool = True
